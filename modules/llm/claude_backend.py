@@ -27,6 +27,8 @@ from modules.llm.lecture_note import (
     collect_known_times,
     format_important_segments,
     format_vlm_entries,
+    CHAPTER_RULES,
+    flow_times_to_seconds,
     normalize_lecture_note,
     render_note_markdown,
     strip_char_count,
@@ -50,7 +52,8 @@ STT_CHUNK_PROMPT = """다음은 강의 영상에서 추출한 STT 구간입니�
 함께 분석해야 할 중요 구간(important_segments)을 최대 3개 고르세요.
 
 [요약 조건]
-1. 강의에서 다룬 개념을 강의 순서대로 정리
+1. 강의에서 다룬 개념을 강의 순서대로 정리하고, 강의 흐름의 각 항목 앞에는 그 내용이 시작된 시각을
+   입력 start(초)를 근거로 [분:초] 형식으로 붙이기
 2. 새로 등장한 용어는 '작은따옴표'로 표시하고 강사가 설명한 정의를 함께 적기
 3. 강사가 든 예시, 비유, 예제 풀이 과정은 핵심만 남기기
 4. "중요하다", "시험에 나온다", "꼭 기억하라" 등 강사가 강조한 내용은 빠뜨리지 않기
@@ -68,7 +71,7 @@ STT_CHUNK_PROMPT = """다음은 강의 영상에서 추출한 STT 구간입니�
 ### 핵심 개념
 - '용어': 설명
 ### 강의 흐름
--
+- [분:초] 내용
 ### 강조 사항
 - (강사가 강조한 내용이 없으면 "없음")
 ### 공지
@@ -83,7 +86,8 @@ STT_CHUNK_PROMPT = """다음은 강의 영상에서 추출한 STT 구간입니�
 important_segments의 index에는 입력 index만 넣고, topic에는 구간 주제, reason에는 고른 이유를 짧게 쓰세요.
 """
 STT_MERGE_PROMPT = ("다음은 한 강의를 앞부분부터 순서대로 나눠 요약한 부분 요약입니다. 같은 '## 강의 요약' 형식으로 "
-                    "하나로 통합하세요. 중복은 합치되 다룬 주제는 빠뜨리지 말고 강의 순서를 유지하세요.\n")
+                    "하나로 통합하세요. 중복은 합치되 다룬 주제는 빠뜨리지 말고 강의 순서를 유지하세요. "
+                    "강의 흐름 항목 앞의 [분:초] 시각은 그대로 두세요.\n")
 VLM_PROMPT = """각 프레임은 강의 영상의 한 장면이며 index, timestamp, OCR 결과가 함께 주어집니다.
 프레임마다 화면 유형(screen_type), 제목(title), 핵심 내용(content), 수식·코드·수치(formula)를 한국어로 정리하세요.
 - 화면과 OCR에서 확인되는 내용만 적고, 읽을 수 없는 글자나 수치는 "판독 불가"로 적으세요.
@@ -97,9 +101,7 @@ FINAL_PROMPT = """강의 영상을 학습용 강의 노트로 정리하세요.
 - 제공된 STT 요약과 VLM 요약에 있는 정보만 사용하세요.
 - 입력 자료에 없는 개념 설명, 예시, 수치, 공식, 결론을 추측하거나 추가하지 마세요.
 - STT와 VLM에서 중복되는 내용은 하나로 합치고, 서로 충돌하면 문장 끝에 "(확인 필요)"를 붙이세요.
-- 강의 흐름을 따라 chapters를 3~7개로 나누세요. 너무 짧은 챕터는 인접 챕터와 합치세요.
-- start와 end는 입력 자료에 있는 초 단위 숫자를 그대로 쓰세요. HH:MM:SS로 바꾸지 마세요.
-  시간을 알 수 없으면 null을 쓰세요.
+{chapter_rules}
 - VLM 자료의 [시작 ~ 끝]은 해당 화면이 보인 시간(초)입니다.
 
 [항목 작성 지침]
@@ -330,16 +332,19 @@ class ClaudeFinalClient(GPUFinalSummaryClient):
         important = [item for item in stt.get("important_segments") or [] if isinstance(item, dict)]
         frames = [item for item in vlm.get("results") or [] if isinstance(item, dict)]
 
-        stt_section = f"[STT 요약 텍스트]\n{str(stt.get('summary', '')).strip()[:FINAL_STT_CHARS]}"
+        # 강의 흐름의 [분:초]를 다른 입력 자료와 같은 초 단위로 바꿔 장 시간에 그대로 쓰게 합니다.
+        stt_text, flow_times = flow_times_to_seconds(str(stt.get('summary', '')).strip()[:FINAL_STT_CHARS])
+        stt_section = f"[STT 요약 텍스트]\n{stt_text}"
         if important:
             stt_section += f"\n\n[STT 주요 구간]\n{format_important_segments(important)}"
         # 강사 화면만 있는 강의도 있으므로 화면 자료가 걸러져 비면 안내 문구를 넣습니다.
         vlm_section = format_vlm_entries(frames, FINAL_VLM_ITEMS) or "(화면 자료에서 확인된 강의 내용이 없습니다.)"
-        prompt = (FINAL_PROMPT.replace("{category_guide}", CATEGORY_GUIDE)
+        prompt = (FINAL_PROMPT.replace("{chapter_rules}", CHAPTER_RULES)
+                  .replace("{category_guide}", CATEGORY_GUIDE)
                   .replace("{video_section}", video_info or "(영상 정보 없음)")
                   .replace("{stt_section}", stt_section).replace("{vlm_section}", vlm_section))
 
-        known_times = collect_known_times(important, frames)
+        known_times = collect_known_times(important, frames) + flow_times
         error = None
         for _ in range(2):
             try:

@@ -30,6 +30,9 @@ TIME_TOLERANCE_SEC = 5.0
 VISUAL_TYPES = ("표", "그래프", "수식", "코드", "도식", "판서")
 # 최종 요약 입력에 넣을 화면을 고를 때의 우선순위입니다. 값이 클수록 먼저 고릅니다.
 SCREEN_PRIORITY = {"수식": 3, "코드": 3, "표": 3, "그래프": 3, "도식": 3, "슬라이드": 2, "판서": 2}
+# 프롬프트에서 요청하는 화면 자료(visuals) 수입니다. 수식 화면이 많은 강의는 화면 자료를 많이 쓰다
+# 출력 상한에 걸려 JSON이 잘리므로, 화면 자료를 줄이고 JSON 맨 끝에 두어 잘려도 장·분류가 남게 합니다.
+PROMPT_MAX_VISUALS = 5
 NOTE_LIMITS = {
     "key_points": 3,
     "terms": 15,
@@ -64,6 +67,32 @@ classification에는 영상 전체 내용을 보고 아래 카테고리 중 하�
 confidence는 0~1 사이 숫자, reason은 근거 한 문장, tags는 주제 키워드 1~5개입니다.
 판단할 정보가 부족하면 OTHER와 낮은 confidence를 쓰세요."""
 
+# STT 요약의 '강의 흐름' 항목 앞 [분:초]·[시:분:초] 표시입니다. 최종 프롬프트에는 초 숫자로 바꿔 넣습니다.
+FLOW_TIME_MARK = re.compile(r"\[(?:(\d{1,2}):)?(\d{1,3}):(\d{2})\]")
+# 장(chapter) 나누기 규칙입니다. 앱의 modules/llm/lecture_note.py(CHAPTER_RULES)와 같게 유지하세요.
+CHAPTER_RULES = """- chapters는 [STT 요약 텍스트]의 '강의 흐름' 항목을 시간 순서대로 3~7개 묶음으로 나눠 만드세요.
+  너무 짧은 챕터는 인접 챕터와 합치세요. 시간상 떨어진 내용을 한 챕터에 섞지 마세요.
+- 각 챕터의 start는 그 챕터에 묶은 첫 강의 흐름 항목의 [초] 숫자를, end는 다음 챕터의 start를 쓰세요.
+  마지막 챕터의 end는 null로 쓰세요. chapters는 start가 빠른 순서대로 쓰세요.
+- start와 end는 입력 자료에 있는 초 단위 숫자를 그대로 쓰세요. HH:MM:SS로 바꾸지 마세요.
+  시간을 알 수 없으면 null을 쓰세요."""
+
+
+def flow_times_to_seconds(text: str) -> tuple[str, list[float]]:
+    """STT 요약 텍스트의 [분:초] 표시를 [초]로 바꾸고, 바꾼 시각 목록을 함께 돌려줍니다."""
+    times: list[float] = []
+
+    def replace(match: re.Match) -> str:
+        hours, minutes, secs = int(match.group(1) or 0), int(match.group(2)), int(match.group(3))
+        if secs >= 60:
+            return match.group(0)
+        total = float(hours * 3600 + minutes * 60 + secs)
+        times.append(total)
+        return f"[{int(total)}]"
+
+    return FLOW_TIME_MARK.sub(replace, text), times
+
+
 NOTE_PROMPT = """
 당신은 강의 영상을 학습용 강의 노트로 정리하는 한국어 요약 전문가입니다.
 
@@ -71,13 +100,12 @@ NOTE_PROMPT = """
 - 제공된 STT 요약과 VLM 요약에 있는 정보만 사용하세요.
 - 입력 자료에 없는 개념 설명, 예시, 수치, 공식, 결론을 추측하거나 추가하지 마세요.
 - STT와 VLM에서 중복되는 내용은 하나로 합치고, 서로 충돌하면 문장 끝에 "(확인 필요)"를 붙이세요.
-- 강의 흐름을 따라 chapters를 3~7개로 나누세요. 너무 짧은 챕터는 인접 챕터와 합치세요.
-- start와 end는 입력 자료에 있는 초 단위 숫자를 그대로 쓰세요. HH:MM:SS로 바꾸지 마세요.
-  시간을 알 수 없으면 null을 쓰세요.
+{chapter_rules}
 - VLM 자료의 [시작 ~ 끝]은 해당 화면이 보인 시간(초)입니다.
 - emphasis에는 강사가 "중요하다", "시험에 나온다", "꼭 기억하라" 등으로 강조한 내용을 쓰세요.
 - notices에는 과제 제출, 시험 일정, 다음 수업 안내 같은 일정·행정 공지만 쓰세요. 강조한 내용은 넣지 마세요.
 - visuals에는 표, 그래프, 수식, 코드, 도식, 판서 자료만 넣으세요. 일반 화면이나 강사 화면은 넣지 마세요.
+- visuals는 복습에 꼭 필요한 자료만 최대 {max_visuals}개 고르고, 출력 맨 끝에 쓰세요.
 
 {category_guide}
 
@@ -95,6 +123,7 @@ NOTE_PROMPT = """
 - 키 이름은 바꾸지 말고, 문자열은 큰따옴표를 쓰고, 마지막 항목 뒤에 쉼표를 붙이지 마세요.
 - 해당 내용이 없으면 빈 배열 []을 쓰세요.
 - 각 문자열은 한 문장으로 짧게 쓰세요.
+- 수식은 역슬래시(\\) 명령 없이 기호로 쓰세요. 예: ∫ dz/z = 2πi, x², a/b, θ
 
 {
   "title": "<강의 주제를 대표하는 제목>",
@@ -111,16 +140,6 @@ NOTE_PROMPT = """
       "screen_notes": ["<슬라이드·판서·코드에서 확인된 내용, 없으면 빈 배열>"]
     }
   ],
-  "visuals": [
-    {
-      "type": "<표 | 그래프 | 수식 | 코드 | 도식 | 판서 중 하나>",
-      "title": "<자료 제목 또는 핵심 내용>",
-      "start": <시작 초 숫자 또는 null>,
-      "end": <끝 초 숫자 또는 null>,
-      "content": ["<입력 자료에 있는 항목, 수치, 식, 코드 동작>"],
-      "meaning": "<이 자료가 설명하는 개념, 근거가 없으면 빈 문자열>"
-    }
-  ],
   "conclusion": ["<복습할 때 꼭 기억할 내용, 2~4개>"],
   "emphasis": ["<강사가 강조한 내용, 없으면 빈 배열>"],
   "notices": ["<과제 제출·시험 일정·다음 수업 안내, 없으면 빈 배열>"],
@@ -129,7 +148,17 @@ NOTE_PROMPT = """
     "confidence": <0~1 사이 숫자>,
     "reason": "<분류 근거 한 문장>",
     "tags": ["<주제 키워드 1~5개>"]
-  }
+  },
+  "visuals": [
+    {
+      "type": "<표 | 그래프 | 수식 | 코드 | 도식 | 판서 중 하나>",
+      "title": "<자료 제목 또는 핵심 내용>",
+      "start": <시작 초 숫자 또는 null>,
+      "end": <끝 초 숫자 또는 null>,
+      "content": ["<입력 자료에 있는 항목, 수치, 식, 코드 동작, 3개 이내>"],
+      "meaning": "<이 자료가 설명하는 개념, 근거가 없으면 빈 문자열>"
+    }
+  ]
 }
 """
 
@@ -263,7 +292,9 @@ class FinalService:
         known_times = self.collect_known_times(stt_data, vlm_data)
 
         prompt = (
-            NOTE_PROMPT.replace("{category_guide}", CATEGORY_GUIDE)
+            NOTE_PROMPT.replace("{chapter_rules}", CHAPTER_RULES)
+            .replace("{max_visuals}", str(PROMPT_MAX_VISUALS))
+            .replace("{category_guide}", CATEGORY_GUIDE)
             .replace("{video_section}", (video_info or "").strip() or NO_VIDEO_INFO)
             .replace("{stt_section}", stt_section)
             .replace("{vlm_section}", vlm_section)
@@ -276,11 +307,14 @@ class FinalService:
             raw = self._generate(current_prompt, max_new_tokens)
             try:
                 data = extract_json_object(raw)
+                truncated = bool(data.pop(TRUNCATED_FLAG, False))
                 note, warnings = normalize_lecture_note(data, known_times)
             except ValueError as error:
                 attempts.append({"raw": raw, "error": str(error)})
                 continue
-            attempts.append({"raw": raw, "error": None})
+            if truncated:
+                warnings.append("출력이 길이 제한으로 잘려 마지막으로 완성된 항목까지만 사용함")
+            attempts.append({"raw": raw, "error": None, "truncated": truncated})
             classification = data.get("classification")
             return {
                 "lecture_note": note,
@@ -326,7 +360,8 @@ class FinalService:
             # stt_json의 summary 필드를 STT 요약 텍스트로 사용합니다.
             text = str(data.get("summary", "")).strip()
         if text:
-            text = self._limit_text(text, self.max_stt_chars)
+            # 강의 흐름의 [분:초]를 다른 입력 자료와 같은 초 단위로 바꿔 장 시간에 그대로 쓰게 합니다.
+            text, _ = flow_times_to_seconds(self._limit_text(text, self.max_stt_chars))
             parts.append(f"[STT 요약 텍스트]\n{text}")
 
         if isinstance(data, Mapping):
@@ -366,6 +401,7 @@ class FinalService:
         """입력 자료에 있는 시간(초)을 모읍니다. 모델이 쓴 시간의 범위 검증에 씁니다."""
         times = []
         if isinstance(stt_data, Mapping):
+            times += flow_times_to_seconds(str(stt_data.get("summary", "")))[1]
             for segment in stt_data.get("important_segments") or []:
                 if isinstance(segment, Mapping):
                     times += [segment.get("start"), segment.get("end")]
@@ -590,8 +626,33 @@ def _clean_text(value: Any) -> str:
     return "" if PLACEHOLDER_PATTERN.match(text) else text
 
 
+# JSON 문자열 안의 역슬래시 하나와 그 뒤 문자를 찾습니다. ``\``(이미 이스케이프된 역슬래시)는 통째로 건너뜁니다.
+JSON_BACKSLASH = re.compile(r"\\(\\|u[0-9a-fA-F]{4}|.)", re.DOTALL)
+# 문법상 맞는 이스케이프지만 뒤에 영문자가 이어지면 LaTeX 명령(\frac, \theta, \nabla 등)으로 봅니다.
+LATEX_LIKE_ESCAPES = {"b", "f", "n", "r", "t"}
+
+
+def repair_json_backslashes(text: str) -> str:
+    r"""모델이 JSON 문자열에 그대로 쓴 LaTeX 역슬래시(``\int``, ``\frac``)를 ``\\``로 고칩니다.
+
+    ``\int``처럼 JSON에 없는 이스케이프는 읽기 오류가 나고, ``\frac``·``\theta``는 오류 없이
+    제어 문자로 바뀌어 내용이 깨지므로 둘 다 글자 그대로의 역슬래시로 둡니다.
+    """
+    def fix(match: re.Match[str]) -> str:
+        token = match.group(1)
+        if token == "\\" or token.startswith("u") and len(token) == 5 or token in ('"', "/"):
+            return match.group(0)
+        if token in LATEX_LIKE_ESCAPES:
+            following = text[match.end() : match.end() + 1]
+            if not following.isascii() or not following.isalpha():
+                return match.group(0)
+        return "\\\\" + token
+
+    return JSON_BACKSLASH.sub(fix, text)
+
+
 def extract_json_object(text: str) -> dict[str, Any]:
-    """모델 출력에서 JSON 객체 하나를 꺼냅니다. 코드 블록과 끝 쉼표는 고쳐서 읽습니다."""
+    """모델 출력에서 JSON 객체 하나를 꺼냅니다. 코드 블록, 끝 쉼표, 수식 역슬래시는 고쳐서 읽습니다."""
     cleaned = re.sub(r"<think>.*?</think>", "", str(text), flags=re.DOTALL)
     cleaned = re.sub(r"```(?:json)?", "", cleaned)
     start = cleaned.find("{")
@@ -600,7 +661,7 @@ def extract_json_object(text: str) -> dict[str, Any]:
         raise ValueError("출력에서 JSON 객체를 찾을 수 없습니다.")
     if end <= start:
         raise ValueError("JSON 객체가 닫히지 않았습니다. 출력이 길이 제한으로 잘렸을 수 있습니다.")
-    candidate = cleaned[start : end + 1]
+    candidate = repair_json_backslashes(cleaned[start : end + 1])
 
     last_error = None
     for attempt in (candidate, re.sub(r",\s*([}\]])", r"\1", candidate)):
@@ -612,7 +673,58 @@ def extract_json_object(text: str) -> dict[str, Any]:
         if not isinstance(data, dict):
             raise ValueError("최상위 값이 JSON 객체가 아닙니다.")
         return data
+
+    # 출력 상한에서 잘린 JSON은 마지막으로 완성된 항목까지만 남기고 괄호를 닫아 읽습니다.
+    salvaged = salvage_truncated_json(repair_json_backslashes(cleaned[start:]))
+    if salvaged is not None:
+        salvaged[TRUNCATED_FLAG] = True
+        return salvaged
     raise ValueError(f"JSON 형식 오류: {last_error.msg} (위치 {last_error.pos})")
+
+
+# 잘린 출력을 복구해 읽었음을 알리는 표시입니다. 강의 노트를 정리할 때 경고로 바꿉니다.
+TRUNCATED_FLAG = "_truncated"
+# 복구할 때 뒤에서부터 시도해 볼 잘림 위치 수입니다.
+SALVAGE_MAX_TRIES = 50
+
+
+def salvage_truncated_json(text: str) -> dict[str, Any] | None:
+    """끝이 잘린 JSON 객체에서 마지막으로 닫힌 값까지 남기고 열린 괄호를 닫아 읽습니다.
+
+    ``text``는 ``{``로 시작해야 합니다. 닫힌 값 바로 뒤에서 자르면 항상 문법이 맞으므로,
+    뒤쪽 위치부터 차례로 시도해 처음 읽히는 결과를 돌려줍니다. 읽을 수 없으면 ``None``입니다.
+    """
+    stack: list[str] = []
+    in_string = escaped = False
+    cuts: list[tuple[int, str]] = []
+    for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char in "{[":
+            stack.append(char)
+        elif char in "}]":
+            if not stack:
+                break
+            stack.pop()
+            if not stack:
+                return None  # 객체가 닫혀 있는데도 읽지 못했으면 잘림이 아닌 다른 형식 오류입니다.
+            closer = "".join("}" if opener == "{" else "]" for opener in reversed(stack))
+            cuts.append((index + 1, closer))
+    for end, closer in reversed(cuts[-SALVAGE_MAX_TRIES:]):
+        try:
+            data = json.loads(text[:end] + closer)
+        except json.JSONDecodeError:
+            continue
+        return data if isinstance(data, dict) else None
+    return None
 
 
 def normalize_lecture_note(

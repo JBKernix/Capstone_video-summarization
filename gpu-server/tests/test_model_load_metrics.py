@@ -88,3 +88,22 @@ def test_runner_preserves_failed_load():
     assert response["status"] == "failed"
     assert response["model_loads"][0]["status"] == "failed"
     assert ACTIVE_LOAD_SINK.get() is None
+
+
+def test_failed_note_raw_output_is_saved_for_diagnosis(tmp_path):
+    import app.inference_jobs as jobs
+
+    store = JobStore()
+    service = SimpleNamespace(
+        summarize_final_note=lambda **kwargs: {
+            "markdown": "대체 요약", "lecture_note": None, "format": "markdown_fallback", "warnings": [],
+            "attempts": [{"raw": '{"title": "깨진 "따옴표""}', "error": "JSON 형식 오류: Expecting ',' delimiter"}],
+        },
+        unload_llm=lambda: None, unload_vlm=lambda: None,
+    )
+    store.create("job-1", "queued")
+    with patch.object(jobs, "NOTE_FAILURE_DIR", tmp_path):
+        InferenceJobRunner(service, store, logging.getLogger("test")).run_final("job-1", None, b"{}", None, b"{}", 2048)
+    assert store.response_data("job-1")["status"] == "completed"
+    saved = (tmp_path / "job-1-1.txt").read_text(encoding="utf-8")
+    assert saved.startswith("# JSON 형식 오류") and '깨진 "따옴표"' in saved

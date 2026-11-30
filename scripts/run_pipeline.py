@@ -50,6 +50,7 @@ from modules.llm.summary_levels import (  # noqa: E402
     DEFAULT_SUMMARY_LEVEL,
     SUMMARY_LEVEL_STT_MODELS,
     SUMMARY_LEVELS,
+    summarizer_level,
 )
 from scripts.run_llm_summary import (  # noqa: E402
     DEFAULT_LLM_SUMMARY_JSON_RELATIVE_PATH,
@@ -419,7 +420,9 @@ def _run_pipeline(args, recorder):
     video_path = resolve_path_pattern(args.video)
     run_dir = Path(args.run_dir)
     stt_options = build_stt_options(args)
-    recorder.update("settings", stt=stt_options)
+    # 요약 단계는 detailed만 상세 프리셋을 쓰고 나머지는 standard로 실행합니다.
+    summary_preset = summarizer_level(getattr(args, "summary_level", DEFAULT_SUMMARY_LEVEL))
+    recorder.update("settings", stt=stt_options, summary_preset=summary_preset)
     recorder.update("input", path=str(video_path.resolve()), size_bytes=video_path.stat().st_size)
     try:
         info = get_video_info(video_path)
@@ -455,7 +458,7 @@ def _run_pipeline(args, recorder):
                 stt_json_path=stt_json_path,
                 output_path=run_path(run_dir, DEFAULT_LLM_SUMMARY_RELATIVE_PATH),
                 output_json_path=run_path(run_dir, DEFAULT_LLM_SUMMARY_JSON_RELATIVE_PATH),
-                summary_level=DEFAULT_SUMMARY_LEVEL,
+                summary_level=summary_preset,
             )
             snapshot_result(llm_summary_json_path, "stt_summary_result.json")
             print(f"STT 요약 저장(txt): {llm_summary_path}")
@@ -500,7 +503,7 @@ def _run_pipeline(args, recorder):
                 ocr_json_path=ocr_path,
                 output_path=run_path(run_dir, DEFAULT_VLM_SUMMARY_RELATIVE_PATH),
                 output_json_path=run_path(run_dir, DEFAULT_VLM_SUMMARY_JSON_RELATIVE_PATH),
-                summary_level=DEFAULT_SUMMARY_LEVEL,
+                summary_level=summary_preset,
             )
             print(f"VLM 요약 저장(txt): {vlm_summary_path}")
             print(f"VLM 요약 저장(json): {vlm_summary_json_path}")
@@ -525,8 +528,9 @@ def _run_pipeline(args, recorder):
                 vlm_summary_json_path=vlm_summary_json_path,
                 output_path=run_path(run_dir, DEFAULT_FINAL_SUMMARY_RELATIVE_PATH),
                 output_json_path=run_path(run_dir, DEFAULT_FINAL_SUMMARY_JSON_RELATIVE_PATH),
-                summary_level=DEFAULT_SUMMARY_LEVEL,
+                summary_level=summary_preset,
                 video_context=load_video_context(run_dir, getattr(args, "input_name", None)),
+                stt_json_path=stt_json_path,
             )
             print(f"최종 요약 저장(txt): {final_summary_path}")
             print(f"최종 요약 저장(json): {final_summary_json_path}")

@@ -54,7 +54,49 @@ def test_short_input_keeps_single_pass_prompt():
     text = " ".join(s["text"] for s in segments)
     LLMService(loader=loader).summarize_stt(text, segments=segments)
     assert len(loader.calls) == 1
-    assert loader.calls[0][0] == LLMService._stt_prompt(text)
+    assert loader.calls[0][0] == LLMService._stt_prompt(LLMService._timed_paragraphs(segments), timed=True)
+
+
+def test_single_pass_prompt_marks_paragraph_times_and_asks_for_flow_times():
+    segments = lecture(20)  # 10초 간격, 0~199초
+    paragraphs = LLMService._timed_paragraphs(segments).splitlines()
+    # 60초 이상 쌓이면 문단을 끊고 각 문단 앞에 시작 시각을 붙입니다. 세그먼트는 하나도 빠지지 않습니다.
+    assert [line.split("]")[0] + "]" for line in paragraphs] == ["[00:00]", "[01:10]", "[02:20]"]
+    joined = " ".join(paragraphs)
+    assert all(f"주제{i} " in joined + " " for i in range(20))
+    prompt = LLMService._stt_prompt("\n".join(paragraphs), timed=True)
+    assert "[STT 결과: [시작 시각] 내용]" in prompt and "- [분:초] 내용" in prompt
+
+
+def test_long_lecture_uses_longer_paragraphs_and_caps_flow_items():
+    from services.llm_service import FLOW_MAX_ITEMS, TIMED_PARAGRAPH_TARGET_COUNT
+
+    segments = lecture(214)  # 10초 간격, 0~2130초(약 35분)
+    paragraphs = LLMService._timed_paragraphs(segments).splitlines()
+    # 1분 단위면 36문단이 되어 흐름 항목이 출력 상한을 넘으므로, 문단 수를 목표치 안팎으로 줄입니다.
+    assert len(paragraphs) <= TIMED_PARAGRAPH_TARGET_COUNT + 1
+    assert all(f"주제{i} " in " ".join(paragraphs) + " " for i in range(214))
+    prompt = LLMService._stt_prompt("\n".join(paragraphs), timed=True)
+    assert f"{FLOW_MAX_ITEMS}개 이내" in prompt and "강의 끝부분까지" in prompt
+    assert f"{FLOW_MAX_ITEMS}개 이내" in LLMService._reduce_prompt([{"start": 0, "end": 60, "summary": "요약"}])
+
+
+def test_flow_comes_before_concepts_so_truncation_keeps_flow():
+    from services.llm_service import CONCEPT_MAX_ITEMS
+
+    # 출력이 상한에서 잘려도 장 시간에 쓰는 강의 흐름이 남도록, 흐름 칸이 핵심 개념 칸보다 앞에 옵니다.
+    for prompt in (LLMService._stt_prompt("[00:00] 내용", timed=True), LLMService._stt_prompt("내용"),
+                   LLMService._reduce_prompt([{"start": 0, "end": 60, "summary": "요약"}])):
+        form = prompt.split("[출력 형식]")[1]
+        assert form.index("### 강의 흐름") < form.index("### 핵심 개념")
+        assert f"{CONCEPT_MAX_ITEMS}개 이내" in prompt
+
+
+def test_text_only_request_keeps_untimed_prompt():
+    loader = CountingLoader(max_input_tokens=100_000)
+    LLMService(loader=loader).summarize_stt("시간 없는 강의")
+    assert loader.calls[0][0] == LLMService._stt_prompt("시간 없는 강의")
+    assert "[분:초]" not in loader.calls[0][0]
 
 
 def test_long_input_is_split_by_segments_without_dropping_any():

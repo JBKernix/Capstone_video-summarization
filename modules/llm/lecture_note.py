@@ -50,6 +50,31 @@ SCREEN_TYPE_PATTERNS = (
     (re.compile(r"기타"), "기타"),
 )
 
+# STT 요약의 '강의 흐름' 항목 앞 [분:초]·[시:분:초] 표시입니다. 최종 프롬프트에는 초 숫자로 바꿔 넣습니다.
+FLOW_TIME_MARK = re.compile(r"\[(?:(\d{1,2}):)?(\d{1,3}):(\d{2})\]")
+# 장(chapter) 나누기 규칙입니다. gpu-server/services/final_service.py(CHAPTER_RULES)와 같게 유지하세요.
+CHAPTER_RULES = """- chapters는 [STT 요약 텍스트]의 '강의 흐름' 항목을 시간 순서대로 3~7개 묶음으로 나눠 만드세요.
+  너무 짧은 챕터는 인접 챕터와 합치세요. 시간상 떨어진 내용을 한 챕터에 섞지 마세요.
+- 각 챕터의 start는 그 챕터에 묶은 첫 강의 흐름 항목의 [초] 숫자를, end는 다음 챕터의 start를 쓰세요.
+  마지막 챕터의 end는 null로 쓰세요. chapters는 start가 빠른 순서대로 쓰세요.
+- start와 end는 입력 자료에 있는 초 단위 숫자를 그대로 쓰세요. HH:MM:SS로 바꾸지 마세요.
+  시간을 알 수 없으면 null을 쓰세요."""
+
+
+def flow_times_to_seconds(text: str) -> tuple[str, list[float]]:
+    """STT 요약 텍스트의 [분:초] 표시를 [초]로 바꾸고, 바꾼 시각 목록을 함께 돌려줍니다."""
+    times: list[float] = []
+
+    def replace(match: re.Match) -> str:
+        hours, minutes, secs = int(match.group(1) or 0), int(match.group(2)), int(match.group(3))
+        if secs >= 60:
+            return match.group(0)
+        total = float(hours * 3600 + minutes * 60 + secs)
+        times.append(total)
+        return f"[{int(total)}]"
+
+    return FLOW_TIME_MARK.sub(replace, text), times
+
 
 def strip_char_count(text: str) -> str:
     return "\n".join(line for line in str(text).splitlines() if not CHAR_COUNT_LINE.match(line)).strip()

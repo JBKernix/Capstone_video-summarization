@@ -1,5 +1,6 @@
 import logging
 import time
+from pathlib import Path
 from contextlib import contextmanager
 from threading import Event, Thread
 from typing import Any, TYPE_CHECKING
@@ -8,6 +9,10 @@ from app.api_models import FinalSummaryResponse, SummaryRequest, SummaryResponse
 from app.job_store import JobStore
 from configs.inference_config import get_summary_level_preset
 from app.model_load_metrics import collect_job_loads
+
+# 강의 노트 JSON을 읽지 못한 모델 원문을 남기는 폴더입니다. 서버 응답에는 원문이 없어 원인을 확인할 때 씁니다.
+NOTE_FAILURE_DIR = Path(__file__).resolve().parents[1] / "logs" / "note_parse_failures"
+
 if TYPE_CHECKING:
     from services.summary_service import SummaryService
 
@@ -29,6 +34,17 @@ class InferenceJobRunner:
         self.keep_vlm_loaded = keep_vlm_loaded
         # 모델 프로필의 입력 한도에 맞춰 중요 구간 묶음을 프리셋보다 작게 할 때 씁니다.
         self.segment_chunk_chars = segment_chunk_chars
+
+    def _save_failed_note(self, job_id: str, number: int, attempt: dict[str, Any]) -> str:
+        """읽지 못한 모델 원문을 파일로 남깁니다. 저장에 실패해도 요약 작업은 계속합니다."""
+        try:
+            NOTE_FAILURE_DIR.mkdir(parents=True, exist_ok=True)
+            path = NOTE_FAILURE_DIR / f"{job_id}-{number}.txt"
+            path.write_text(f"# {attempt['error']}\n{attempt.get('raw') or ''}", encoding="utf-8")
+            return str(path)
+        except OSError as error:
+            self.logger.warning("job_id=%s | 실패 원문 저장 실패: %s", job_id, error)
+            return "저장 안 됨"
 
     @contextmanager
     def log_stage(self, job_id: str, stage: str):
@@ -282,9 +298,10 @@ class InferenceJobRunner:
                     max_important_segments=max_important_segments,
                     video_info=video_info,
                 )
-            for attempt in final_note["attempts"]:
+            for number, attempt in enumerate(final_note["attempts"], start=1):
                 if attempt["error"]:
-                    self.logger.warning("job_id=%s | 강의 노트 JSON 읽기 실패: %s", job_id, attempt["error"])
+                    saved = self._save_failed_note(job_id, number, attempt)
+                    self.logger.warning("job_id=%s | 강의 노트 JSON 읽기 실패: %s | 원문=%s", job_id, attempt["error"], saved)
             self.logger.info("job_id=%s | final summary format=%s", job_id, final_note["format"])
 
             result = FinalSummaryResponse(

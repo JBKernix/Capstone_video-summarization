@@ -106,6 +106,15 @@ class PipelineSttTests(unittest.TestCase):
 
 class PipelineVlmTests(unittest.TestCase):
     def test_main_requests_vlm_summary_after_ocr(self):
+        self._run_main_and_check_vlm_level("standard", "standard")
+
+    def test_detailed_level_applies_detailed_summary_preset(self):
+        self._run_main_and_check_vlm_level("detailed", "detailed")
+
+    def test_simple_level_keeps_standard_summary_preset(self):
+        self._run_main_and_check_vlm_level("simple", "standard")
+
+    def _run_main_and_check_vlm_level(self, user_level, expected_preset):
         with tempfile.TemporaryDirectory() as temp_dir:
             run_dir = Path(temp_dir)
             args = SimpleNamespace(
@@ -119,7 +128,7 @@ class PipelineVlmTests(unittest.TestCase):
                 ocr_lang="korean",
                 skip_ocr=False,
                 skip_vlm=False,
-                summary_level="standard",
+                summary_level=user_level,
                 skip_stt=False,
             )
             video_path = run_dir / "input.mp4"
@@ -158,8 +167,18 @@ class PipelineVlmTests(unittest.TestCase):
             ocr_json_path=ocr_path,
             output_path=vlm_summary_path,
             output_json_path=vlm_summary_json_path,
-            summary_level="standard",
+            summary_level=expected_preset,
         )
+
+
+class SummarizerLevelTests(unittest.TestCase):
+    def test_only_detailed_changes_summarizer_preset(self):
+        from modules.llm.summary_levels import summarizer_level
+
+        self.assertEqual(summarizer_level("detailed"), "detailed")
+        self.assertEqual(summarizer_level("standard"), "standard")
+        self.assertEqual(summarizer_level("simple"), "standard")
+        self.assertEqual(summarizer_level(None), "standard")
 
 
 if __name__ == "__main__":

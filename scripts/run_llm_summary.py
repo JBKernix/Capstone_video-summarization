@@ -40,7 +40,7 @@ def run_llm_summary_step(
     client = get_summary_client("stt")
     result = client.summarize_stt_file_result(
         stt_json_path=stt_json_path,
-        summary_level=DEFAULT_SUMMARY_LEVEL,
+        summary_level=summary_level,
     )
     stt_result = load_json(stt_json_path)
     result = {

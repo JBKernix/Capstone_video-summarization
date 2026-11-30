@@ -21,6 +21,17 @@ SECTION_TARGET_TOKENS = 6000
 # 다음 구간에 문맥으로 넘기는 이전 구간 요약의 끝부분과, 참고용으로 다시 보여 주는 이전 구간 STT 끝부분(글자 수)
 SECTION_CONTEXT_CHARS = 600
 SECTION_OVERLAP_CHARS = 300
+# 한 번에 요약할 때 STT를 이 길이(초) 이상의 문단으로 묶고 문단 앞에 [분:초]를 붙입니다.
+# 요약의 '강의 흐름' 항목마다 시작 시각을 적게 해, 최종 노트가 장 시간을 추측하지 않고 이 시각을 쓰게 합니다.
+# 긴 강의는 문단마다 흐름 항목을 만들다 출력 토큰 상한에 걸려 뒷부분이 잘리므로,
+# 문단이 TIMED_PARAGRAPH_TARGET_COUNT개 안팎이 되도록 문단 길이를 영상 길이에 맞춰 늘립니다.
+TIMED_PARAGRAPH_SEC = 60.0
+TIMED_PARAGRAPH_TARGET_COUNT = 20
+# '강의 흐름' 항목 수 상한입니다. 항목이 많으면 1024토큰 안에 강의 끝까지 담지 못합니다.
+FLOW_MAX_ITEMS = 12
+# 핵심 개념 항목 수 상한입니다. 개념을 많이 쓰면 출력 상한에 걸려 뒤쪽 칸이 잘립니다.
+# 잘리더라도 장 시간에 쓰는 '강의 흐름'은 남도록 출력 형식에서 강의 흐름을 핵심 개념보다 앞에 둡니다.
+CONCEPT_MAX_ITEMS = 8
 # 토큰 수를 셀 수 없는 로더에서 쓰는 한국어 STT 토큰/글자 비율(실측 11,610자 → 8,424토큰 ≈ 0.73에 여유를 둠)
 FALLBACK_TOKENS_PER_CHAR = 0.8
 # 로더가 입력 토큰 상한 초과로 거부할 때 쓰는 메시지 일부입니다.
@@ -67,7 +78,8 @@ class LLMService:
         구간별로 요약한 뒤 하나로 통합합니다(map-reduce). 앞부분만 잘라 쓰지 않습니다.
         """
         max_new_tokens = self._validate_max_new_tokens(max_new_tokens)
-        prompt = self._stt_prompt(stt_text)
+        timed_text = self._timed_paragraphs(segments) if segments else ""
+        prompt = self._stt_prompt(timed_text, timed=True) if timed_text else self._stt_prompt(stt_text)
         if self._fits(prompt):
             try:
                 return strip_char_count(self._generate(prompt, max_new_tokens))
@@ -79,19 +91,70 @@ class LLMService:
             segments = self._text_to_segments(stt_text)
         return self._summarize_stt_in_sections(segments, max_new_tokens, progress_callback)
 
+    @classmethod
+    def _timed_paragraphs(cls, segments: list[dict[str, Any]]) -> str:
+        """STT 세그먼트를 문단으로 묶어 "[분:초] 내용" 줄로 만듭니다.
+
+        문단 길이는 TIMED_PARAGRAPH_SEC 이상이고, 긴 강의는 문단이 TIMED_PARAGRAPH_TARGET_COUNT개
+        안팎이 되도록 늘립니다(35분 강의 → 약 107초).
+
+        시작 시각이 없는 세그먼트만 있으면 빈 문자열을 돌려줍니다(시간 없는 프롬프트 사용).
+        """
+        paragraph_sec = cls._paragraph_seconds(segments)
+        lines, current, current_start = [], [], None
+        for segment in segments:
+            text = str(segment.get("text", "")).strip()
+            if not text:
+                continue
+            try:
+                start = float(segment.get("start"))
+            except (TypeError, ValueError):
+                start = None
+            if current_start is None:
+                current_start = start
+            current.append(text)
+            if start is not None and current_start is not None and start - current_start >= paragraph_sec:
+                lines.append(f"[{cls._format_time(current_start)}] {' '.join(current)}")
+                current, current_start = [], None
+        if current:
+            lines.append(f"[{cls._format_time(current_start)}] {' '.join(current)}")
+        if not any(not line.startswith("[--:--]") for line in lines):
+            return ""
+        return "\n".join(lines)
+
     @staticmethod
-    def _stt_prompt(stt_text: str) -> str:
+    def _paragraph_seconds(segments: list[dict[str, Any]]) -> float:
+        starts = []
+        for segment in segments:
+            try:
+                starts.append(float(segment.get("start")))
+            except (TypeError, ValueError):
+                continue
+        span = max(starts) - min(starts) if starts else 0.0
+        return max(TIMED_PARAGRAPH_SEC, span / TIMED_PARAGRAPH_TARGET_COUNT)
+
+    @staticmethod
+    def _stt_prompt(stt_text: str, timed: bool = False) -> str:
+        source_label = "[STT 결과: [시작 시각] 내용]" if timed else "[STT 결과]"
+        flow_rule = (
+            "1. 강의에서 다룬 개념을 강의 순서대로 정리하고, 강의 흐름의 각 항목 앞에는 그 내용이 시작된 시각을\n"
+            "   STT 결과의 [분:초] 표시를 근거로 [분:초] 형식으로 붙이기.\n"
+            f"   강의 흐름은 {FLOW_MAX_ITEMS}개 이내의 한 줄 항목으로 쓰고, 같은 주제가 이어지는 문단은 한 항목으로 묶어\n"
+            "   강의 끝부분까지 빠짐없이 담기"
+            if timed else "1. 강의에서 다룬 개념을 강의 순서대로 정리"
+        )
+        flow_format = "- [분:초] 내용" if timed else "-"
         return f"""
 다음은 강의 영상에서 추출한 STT 음성 인식 결과입니다.
 
-[STT 결과]
+{source_label}
 {stt_text}
 
 위 강의 내용을 학습자가 복습할 수 있도록 한국어로 요약해줘.
 
 [요약 조건]
-1. 강의에서 다룬 개념을 강의 순서대로 정리
-2. 새로 등장한 용어는 '작은따옴표'로 표시하고 강사가 설명한 정의를 함께 적기
+{flow_rule}
+2. 새로 등장한 용어는 '작은따옴표'로 표시하고 강사가 설명한 정의를 함께 적되, 핵심 개념은 중요한 것만 {CONCEPT_MAX_ITEMS}개 이내로 고르기
 3. 강사가 든 예시, 비유, 예제 풀이 과정은 핵심만 남기기
 4. "중요하다", "시험에 나온다", "꼭 기억하라" 등 강사가 강조한 내용은 빠뜨리지 않기
 5. 출석 확인, 잡담, 마이크·장비 점검, 반복 설명은 제거
@@ -107,11 +170,11 @@ class LLMService:
 ### 학습 주제
 -
 
-### 핵심 개념
-- '용어': 설명
-
 ### 강의 흐름
--
+{flow_format}
+
+### 핵심 개념
+- '용어': 설명 ({CONCEPT_MAX_ITEMS}개 이내)
 
 ### 강조 사항
 - (강사가 강조한 내용이 없으면 "없음")
@@ -374,11 +437,11 @@ class LLMService:
 [통합 조건]
 1. 강의 순서를 유지하고, 모든 구간의 주제를 끝까지 빠뜨리지 않기
 2. 여러 구간에 반복된 개념·설명은 처음 나온 시각 기준으로 한 번만 적기
-3. 새로 등장한 용어는 '작은따옴표'로 표시하고 정의를 함께 적기
+3. 새로 등장한 용어는 '작은따옴표'로 표시하고 정의를 함께 적되, 핵심 개념은 중요한 것만 {CONCEPT_MAX_ITEMS}개 이내로 고르기
 4. 강사가 강조한 내용은 모두 남기기
 5. 강조 사항과 공지를 구분하기: 공지는 과제 제출, 시험 일정, 다음 수업 안내 같은 일정·행정 안내만 해당하고,
    "시험에 나온다", "중요하다"처럼 내용을 강조한 말은 강조 사항에 적기
-6. 강의 흐름의 각 항목 앞에는 해당 내용의 시작 시각을 [분:초] 형식으로 적기
+6. 강의 흐름의 각 항목 앞에는 해당 내용의 시작 시각을 [분:초] 형식으로 적고, {FLOW_MAX_ITEMS}개 이내의 한 줄 항목으로 쓰기
 7. 구간 요약에 없는 설명, 예시, 수치는 추가하지 않기
 8. 전체 1200자 이내로 작성하고, 강의가 길면 예시를 줄이더라도 다룬 주제는 끝까지 빠뜨리지 않기 (글자 수는 출력하지 않기)
 
@@ -388,11 +451,11 @@ class LLMService:
 ### 학습 주제
 -
 
-### 핵심 개념
-- '용어': 설명
-
 ### 강의 흐름
 - [분:초]
+
+### 핵심 개념
+- '용어': 설명 ({CONCEPT_MAX_ITEMS}개 이내)
 
 ### 강조 사항
 - (강사가 강조한 내용이 없으면 "없음")

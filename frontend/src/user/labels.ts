@@ -14,7 +14,7 @@ export const FRIENDLY_STEPS: Record<number, { title: string; description: string
 export const FRIENDLY_LEVELS: Record<string, { name: string; description: string }> = {
   simple: { name: '빠르게', description: '짧은 시간 안에 훑어보기' },
   standard: { name: '표준', description: '속도와 정확도의 균형 · 추천' },
-  detailed: { name: '꼼꼼하게', description: '받아쓰기 정확도 우선 · 시간이 더 걸려요' },
+  detailed: { name: '꼼꼼하게', description: '받아쓰기 정확도와 더 자세한 노트 · 시간이 더 걸려요' },
 }
 
 // 서버 modules/llm/category.py의 CATEGORY_LABELS와 같은 순서·이름입니다.

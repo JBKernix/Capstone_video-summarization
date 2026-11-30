@@ -21,7 +21,9 @@ from modules.llm.category import (  # noqa: E402
     format_video_info,
     normalize_classification,
 )
+from modules.llm.chapter_alignment import finalize_chapter_times  # noqa: E402
 from modules.llm.final_summarizer_client import GPUFinalSummaryClient  # noqa: E402
+from modules.llm.lecture_note import render_note_markdown  # noqa: E402
 from modules.llm.summary_levels import (  # noqa: E402
     DEFAULT_SUMMARY_LEVEL,
     SUMMARY_LEVELS,
@@ -44,8 +46,13 @@ def run_final_summary_step(
     output_json_path: str | Path | None = None,
     summary_level: str = DEFAULT_SUMMARY_LEVEL,
     video_context: dict | None = None,
+    stt_json_path: str | Path | None = None,
 ) -> tuple[Path, Path]:
-    """``video_context``(제목·채널·설명)는 최종 요약 요청에 함께 넣어 카테고리 분류에 참고합니다."""
+    """``video_context``(제목·채널·설명)는 최종 요약 요청에 함께 넣어 카테고리 분류에 참고합니다.
+
+    강의 노트가 있으면 장 시간을 시간 순서로 정리하고, 시간이 대부분 비어 있으면
+    ``stt_json_path``의 STT 원문으로 장 시간을 채웁니다(``finalize_chapter_times``).
+    """
     output_path = Path(output_path)
     output_json_path = Path(output_json_path or output_path.with_name("final_summary_result.json"))
 
@@ -53,9 +60,17 @@ def run_final_summary_step(
     result = client.summarize_files_result(
         stt_summary_json_path=stt_summary_json_path,
         vlm_summary_json_path=vlm_summary_json_path,
-        summary_level=DEFAULT_SUMMARY_LEVEL,
+        summary_level=summary_level,
         video_info=format_video_info(video_context),
     )
+    note = result.get("lecture_note")
+    if isinstance(note, dict) and note.get("chapters"):
+        segments = load_json(stt_json_path).get("segments") if stt_json_path else None
+        note, timeline = finalize_chapter_times(note, segments)
+        markdown = render_note_markdown(note)
+        result = {**result, "lecture_note": note, "summary": markdown, "chapter_timeline": timeline}
+        if "final_summary" in result:
+            result["final_summary"] = markdown
 
     result = {
         "source": {
