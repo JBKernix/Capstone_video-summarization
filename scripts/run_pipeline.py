@@ -27,6 +27,7 @@ from modules.common import (  # noqa: E402
 )
 from modules.preprocess import (
     DEFAULT_INTERVAL_SECONDS,
+    DEFAULT_MAX_FRAMES_PER_SEGMENT,
     DEFAULT_SAMPLING_METHOD,
     DEFAULT_SCENE_MIN_GAP_SECONDS,
     DEFAULT_SCENE_THRESHOLD,
@@ -44,10 +45,12 @@ from modules.stt import (  # noqa: E402
     DEFAULT_STT_BEAM_SIZE,
 )
 from modules.ocr import DEFAULT_OCR_LANGUAGE  # noqa: E402
+from modules.llm.category import load_video_context  # noqa: E402
 from modules.llm.summary_levels import (  # noqa: E402
     DEFAULT_SUMMARY_LEVEL,
     SUMMARY_LEVEL_STT_MODELS,
     SUMMARY_LEVELS,
+    summarizer_level,
 )
 from scripts.run_llm_summary import (  # noqa: E402
     DEFAULT_LLM_SUMMARY_JSON_RELATIVE_PATH,
@@ -186,6 +189,12 @@ def parse_args():
         help="연속 화면 전환 프레임 사이의 최소 간격입니다.",
     )
     parser.add_argument(
+        "--max-frames-per-segment",
+        type=int,
+        default=DEFAULT_MAX_FRAMES_PER_SEGMENT,
+        help="representative 방식에서 중요 구간 하나당 남길 최대 대표 프레임 수입니다.",
+    )
+    parser.add_argument(
         "--ocr-lang",
         default=DEFAULT_OCR_LANGUAGE,
         help="OCR 엔진에 전달할 언어 설정입니다.",
@@ -204,7 +213,7 @@ def parse_args():
         "--summary-level",
         choices=SUMMARY_LEVELS,
         default=DEFAULT_SUMMARY_LEVEL,
-        help="Whisper 음성 인식 모델: simple=base, standard=small, detailed=medium. 화면 분석 범위는 동일합니다.",
+        help="Whisper 음성 인식 모델: simple=small, standard=medium, detailed=large. 화면 분석 범위는 동일합니다.",
     )
     # NOTE: --skip-stt를 사용하면 STT뿐 아니라 이후 모든 단계(요약/프레임/OCR/VLM/최종요약)가
     # 연쇄적으로 건너뛰어져 옵션 설명과 실제 동작이 달라 혼란을 줄 수 있어 우선 비활성화합니다.
@@ -238,7 +247,7 @@ def parse_args():
 def build_stt_options(args: argparse.Namespace) -> dict:
     """명령줄 인자와 설정 파일을 합쳐 STT 실행 옵션을 구성합니다.
 
-    summary_level별 Whisper 모델 크기(simple=base, standard=small, detailed=medium)를
+    summary_level별 Whisper 모델 크기(simple=small, standard=medium, detailed=large)를
     기본값으로 사용하며, --stt-model-size를 명시하면 그 값이 우선합니다.
 
     Args:
@@ -294,6 +303,7 @@ def run_preprocess_step(
     scene_threshold: float,
     scene_min_gap_seconds: float,
     important_segments_path: Path | None = None,
+    max_frames_per_segment: int = DEFAULT_MAX_FRAMES_PER_SEGMENT,
 ) -> Path:
     """영상 정보를 확인하고 프레임 이미지와 메타데이터를 생성합니다."""
     if not video_path.exists():
@@ -322,6 +332,7 @@ def run_preprocess_step(
         scene_min_gap_seconds=scene_min_gap_seconds,
         project_root=PROJECT_ROOT,
         important_segments_path=important_segments_path,
+        max_frames_per_segment=max_frames_per_segment,
     )
 
     metadata_path = run_path(run_dir, DEFAULT_FRAME_METADATA_RELATIVE_PATH)
@@ -409,7 +420,9 @@ def _run_pipeline(args, recorder):
     video_path = resolve_path_pattern(args.video)
     run_dir = Path(args.run_dir)
     stt_options = build_stt_options(args)
-    recorder.update("settings", stt=stt_options)
+    # 요약 단계는 detailed만 상세 프리셋을 쓰고 나머지는 standard로 실행합니다.
+    summary_preset = summarizer_level(getattr(args, "summary_level", DEFAULT_SUMMARY_LEVEL))
+    recorder.update("settings", stt=stt_options, summary_preset=summary_preset)
     recorder.update("input", path=str(video_path.resolve()), size_bytes=video_path.stat().st_size)
     try:
         info = get_video_info(video_path)
@@ -445,7 +458,7 @@ def _run_pipeline(args, recorder):
                 stt_json_path=stt_json_path,
                 output_path=run_path(run_dir, DEFAULT_LLM_SUMMARY_RELATIVE_PATH),
                 output_json_path=run_path(run_dir, DEFAULT_LLM_SUMMARY_JSON_RELATIVE_PATH),
-                summary_level=DEFAULT_SUMMARY_LEVEL,
+                summary_level=summary_preset,
             )
             snapshot_result(llm_summary_json_path, "stt_summary_result.json")
             print(f"STT 요약 저장(txt): {llm_summary_path}")
@@ -466,6 +479,7 @@ def _run_pipeline(args, recorder):
                 scene_threshold=args.scene_threshold,
                 scene_min_gap_seconds=args.scene_min_gap_seconds,
                 important_segments_path=llm_summary_json_path,
+                max_frames_per_segment=args.max_frames_per_segment,
             )
 
     with _stage_timeline("5/7", "OCR 분석") as stage:
@@ -489,7 +503,7 @@ def _run_pipeline(args, recorder):
                 ocr_json_path=ocr_path,
                 output_path=run_path(run_dir, DEFAULT_VLM_SUMMARY_RELATIVE_PATH),
                 output_json_path=run_path(run_dir, DEFAULT_VLM_SUMMARY_JSON_RELATIVE_PATH),
-                summary_level=DEFAULT_SUMMARY_LEVEL,
+                summary_level=summary_preset,
             )
             print(f"VLM 요약 저장(txt): {vlm_summary_path}")
             print(f"VLM 요약 저장(json): {vlm_summary_json_path}")
@@ -514,7 +528,9 @@ def _run_pipeline(args, recorder):
                 vlm_summary_json_path=vlm_summary_json_path,
                 output_path=run_path(run_dir, DEFAULT_FINAL_SUMMARY_RELATIVE_PATH),
                 output_json_path=run_path(run_dir, DEFAULT_FINAL_SUMMARY_JSON_RELATIVE_PATH),
-                summary_level=DEFAULT_SUMMARY_LEVEL,
+                summary_level=summary_preset,
+                video_context=load_video_context(run_dir, getattr(args, "input_name", None)),
+                stt_json_path=stt_json_path,
             )
             print(f"최종 요약 저장(txt): {final_summary_path}")
             print(f"최종 요약 저장(json): {final_summary_json_path}")

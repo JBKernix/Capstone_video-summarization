@@ -51,7 +51,7 @@ def run_vlm_summary_step(
     client = get_summary_client("vlm")
     results = client.summarize_ocr_file(
         ocr_json_path=ocr_json_path,
-        summary_level=DEFAULT_SUMMARY_LEVEL,
+        summary_level=summary_level,
     )
     result_payload = {
         "source": {

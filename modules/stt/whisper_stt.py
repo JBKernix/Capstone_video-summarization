@@ -11,6 +11,19 @@ DEFAULT_STT_DEVICE = None
 DEFAULT_STT_TEMPERATURE = 0.0
 DEFAULT_STT_BEAM_SIZE = None
 
+# 반복 환각(같은 문장이 끝없이 이어지는 현상)을 막는 Whisper 디코딩 설정입니다.
+# temperature를 단일 값으로 넘기면 Whisper의 재시도(fallback)가 꺼지므로,
+# 시작 온도부터 1.0까지 0.2씩 올리는 목록으로 바꿔 전달합니다.
+STT_TEMPERATURE_STEP = 0.2
+DEFAULT_ANTI_HALLUCINATION_OPTIONS: dict[str, Any] = {
+    # 앞 구간 텍스트를 다음 구간의 프롬프트로 쓰지 않아 반복이 이어지지 않게 합니다.
+    "condition_on_previous_text": False,
+    # 출력 압축률이 이보다 높으면(=같은 말 반복) 더 높은 온도로 다시 디코딩합니다.
+    "compression_ratio_threshold": 2.4,
+    "logprob_threshold": -1.0,
+    "no_speech_threshold": 0.6,
+}
+
 
 def _load_whisper_module():
     """Whisper 패키지를 지연 import합니다.
@@ -79,6 +92,24 @@ def _clean_transcribe_options(options: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in options.items() if value is not None}
 
 
+def build_temperature_schedule(temperature: Any) -> Any:
+    """단일 온도를 Whisper fallback용 온도 목록으로 바꿉니다.
+
+    Args:
+        temperature: 시작 온도(숫자) 또는 이미 만든 온도 목록입니다.
+
+    Returns:
+        숫자면 ``(t, t+0.2, ..., 1.0)`` 튜플, 그 밖의 값은 그대로 반환합니다.
+    """
+    if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
+        return temperature
+    start = max(0.0, min(float(temperature), 1.0))
+    schedule = [start]
+    while schedule[-1] + STT_TEMPERATURE_STEP <= 1.0 + 1e-9:
+        schedule.append(round(schedule[-1] + STT_TEMPERATURE_STEP, 2))
+    return tuple(schedule)
+
+
 def run_whisper_stt(
     audio_path: str | Path,
     model_size: str = DEFAULT_STT_MODEL_SIZE,
@@ -94,6 +125,8 @@ def run_whisper_stt(
         language: 음성 인식 언어 코드입니다. 예: ``ko``.
         device: 모델 실행 장치입니다. ``None``이면 Whisper 기본값을 사용합니다.
         **transcribe_options: Whisper ``transcribe``에 추가로 전달할 옵션입니다.
+            반복 환각 방지 기본값(``DEFAULT_ANTI_HALLUCINATION_OPTIONS``)보다 우선합니다.
+            숫자 ``temperature``는 fallback 온도 목록으로 바뀝니다.
 
     Returns:
         Whisper가 반환한 원본 STT 결과 딕셔너리입니다.
@@ -105,9 +138,12 @@ def run_whisper_stt(
         {
             "language": language,
             "verbose": False,
+            **DEFAULT_ANTI_HALLUCINATION_OPTIONS,
             **transcribe_options,
         }
     )
+    if "temperature" in options:
+        options["temperature"] = build_temperature_schedule(options["temperature"])
     return model.transcribe(str(path), **options)
 
 
